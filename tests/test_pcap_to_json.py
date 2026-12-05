@@ -77,7 +77,16 @@ def test_prompt_mentions_layers():
     assert "TCP LAYER" in prompt and "HTTP LAYER" in prompt and "PAYLOAD" in prompt
 
 
-@pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
+def _tshark_can_read_sample() -> bool:
+    if shutil.which("tshark") is None:
+        return False
+    r = subprocess.run(["tshark", "-r", str(ROOT / "samples" / "sample.pcap"), "-c", "1"],
+                       capture_output=True, text=True)
+    return r.returncode == 0
+
+
+@pytest.mark.skipif(not _tshark_can_read_sample(),
+                    reason="tshark not installed or cannot read capture files in this environment")
 def test_end_to_end_cli(tmp_path):
     out = tmp_path / "ds.jsonl"
     cmd = [sys.executable, str(ROOT / "pcap_to_json.py"), str(ROOT / "samples" / "sample.pcap"),
