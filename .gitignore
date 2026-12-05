@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+*.log
+*.json
+!tests/fixtures_tshark_sample.json
