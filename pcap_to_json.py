@@ -1,523 +1,531 @@
+#!/usr/bin/env python3
+"""LLM Packet Analyzer — turn PCAPs into an LLM-annotated training dataset.
+
+Pipeline:  PCAP ──tshark──▶ JSON ──extract──▶ per-packet details ──LLM──▶ dataset
+
+Usage:
+    python pcap_to_json.py capture.pcap                       # LM Studio on localhost:1234
+    python pcap_to_json.py capture.pcap --no-llm              # structured dataset only
+    python pcap_to_json.py capture.pcap --llm-url http://host:1234/v1 --model my-model
+    python pcap_to_json.py capture.pcap --limit 50 --jsonl -o out.jsonl
+
+Environment overrides: LM_STUDIO_URL, LLM_MODEL.
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
-import subprocess
-import os
 import logging
+import os
+import shutil
+import subprocess
+import sys
 import time
-from datetime import datetime
-from typing import Dict, List, Any, Optional
+from typing import Any, Dict, List, Optional
+
 import requests
-import shutil  # to check if tshark is in PATH
 
-# ---------------------------
-# CONFIGURATION & SETUP
-# ---------------------------
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 
-# Configure logging to show info on the console as well as in a log file.
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    filename='llm_packet_analyzer.log',
-    filemode='a'
-)
-console = logging.StreamHandler()
-console.setLevel(logging.INFO)
-formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-console.setFormatter(formatter)
-logging.getLogger('').addHandler(console)
+DEFAULT_LLM_URL = os.getenv("LM_STUDIO_URL", "http://localhost:1234/v1")
+DEFAULT_MODEL = os.getenv("LLM_MODEL", "deepseek-coder-v2-lite-instruct")
 
-# Set up file paths (use raw strings or double backslashes on Windows)
-pcap_path = r"4.pcap"  # Update to your actual file
-json_path = r"q.json"
-dataset_out = r"llm_enhanced_dataset.json"
-
-# LM Studio server configuration (adjust port if needed)
-LM_STUDIO_URL = "http://10.5.0.2:1234/v1/chat/completions"
-
-# Configure which LLM to use - DeepSeek Coder is recommended for technical analysis
-LLM_CONFIG = {
-    "model": "deepseek-coder-v2-lite-instruct",  # Identifier for DeepSeek Coder
-    "temperature": 0.2,       # Low temperature for more focused, deterministic outputs
-    "max_tokens": 1024,       # Generous token limit for detailed analysis
+LLM_CONFIG: Dict[str, Any] = {
+    "model": DEFAULT_MODEL,
+    "temperature": 0.2,
+    "max_tokens": 1024,
     "top_p": 0.95,
-    "timeout": 60             # Timeout in seconds
+    "timeout": 60,
 }
 
-# ---------------------------
-# HELPER FUNCTIONS
-# ---------------------------
+SYSTEM_PROMPT = (
+    "You are a network security expert analyzing packet captures. Provide detailed, "
+    "technical analysis of network packets explaining exactly what is happening, "
+    "potential security implications, and context about the protocols involved."
+)
 
-def verify_file(file_path: str, description: str) -> bool:
-    """Verify that a file exists and print its details."""
-    if os.path.exists(file_path):
-        size = os.path.getsize(file_path)
-        msg = f"{description} exists: {file_path} (size: {size} bytes)"
-        logging.info(msg)
-        print(f"[INFO] {msg}")
-        return True
-    else:
-        msg = f"{description} not found: {file_path}"
-        logging.error(msg)
-        print(f"[ERROR] {msg}")
-        return False
+logger = logging.getLogger("llm_packet_analyzer")
+
+
+def setup_logging(log_file: Optional[str] = "llm_packet_analyzer.log", verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    fmt = "%(asctime)s - %(levelname)s - %(message)s"
+    handlers: List[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    if log_file:
+        handlers.append(logging.FileHandler(log_file))
+    logging.basicConfig(level=level, format=fmt, handlers=handlers, force=True)
+
+
+# ---------------------------------------------------------------------------
+# PCAP -> JSON (tshark)
+# ---------------------------------------------------------------------------
 
 def check_tshark_installed() -> bool:
-    """Check if tshark is available in the system PATH."""
     if shutil.which("tshark") is None:
-        msg = "tshark executable not found in PATH. Please install Wireshark and add tshark to PATH."
-        logging.error(msg)
-        print(f"[ERROR] {msg}")
+        logger.error("tshark not found in PATH. Install Wireshark/tshark and retry.")
         return False
-    logging.info("tshark is installed and found in PATH.")
     return True
 
-def extract_pcap_to_json(pcap_path: str, json_path: str) -> bool:
-    """Extract PCAP to JSON using tshark with detailed options."""
+
+def extract_pcap_to_json(pcap_path: str, json_path: str, include_hex: bool = False) -> bool:
+    """Run tshark to convert a PCAP into verbose JSON."""
     if not os.path.exists(pcap_path):
-        msg = f"PCAP file not found: {pcap_path}"
-        logging.error(msg)
-        print(f"[ERROR] {msg}")
+        logger.error("PCAP file not found: %s", pcap_path)
         return False
 
-    cmd = [
-        "tshark",
-        "-r", pcap_path,
-        "-T", "json",
-        "-x",  # Include hex dumps
-        "-V"   # Verbose output
-    ]
-    
-    logging.info(f"Converting {pcap_path} to JSON using command: {' '.join(cmd)}")
+    cmd = ["tshark", "-r", pcap_path, "-T", "json", "-V"]
+    if include_hex:
+        cmd.append("-x")
+
+    logger.info("Running: %s", " ".join(cmd))
     try:
         with open(json_path, "w") as outfile:
             result = subprocess.run(cmd, stdout=outfile, stderr=subprocess.PIPE, text=True)
-        if result.returncode != 0:
-            msg = f"tshark conversion failed: {result.stderr}"
-            logging.error(msg)
-            print(f"[ERROR] {msg}")
-            return False
-        logging.info(f"Successfully converted PCAP to JSON at {json_path}")
-    except Exception as e:
-        logging.exception(f"Exception during tshark conversion: {e}")
-        print(f"[ERROR] Exception during tshark conversion: {e}")
+    except OSError as exc:
+        logger.exception("tshark failed to start: %s", exc)
         return False
 
-    # Verify that the JSON file was created and is non-empty.
-    return verify_file(json_path, "JSON output file")
+    if result.returncode != 0:
+        logger.error("tshark conversion failed: %s", result.stderr.strip())
+        return False
+
+    size = os.path.getsize(json_path)
+    logger.info("Wrote %s (%d bytes)", json_path, size)
+    return size > 0
+
+
+# ---------------------------------------------------------------------------
+# Packet detail extraction
+# ---------------------------------------------------------------------------
 
 def get_protocol_hierarchy(frame_info: Dict) -> List[str]:
-    """Extract the protocol stack from frame data."""
-    if 'frame' in frame_info and 'frame.protocols' in frame_info['frame']:
-        return frame_info['frame']['frame.protocols'].split(':')
-    return []
+    protocols = frame_info.get("frame", {}).get("frame.protocols", "")
+    return protocols.split(":") if protocols else []
 
-def get_field_safely(data: Dict, field_path: str, default: str = "N/A") -> Any:
-    """Safely extract fields from nested dictionary structure."""
-    current = data
-    for part in field_path.split('.'):
-        if isinstance(current, dict) and part in current:
-            current = current[part]
-        else:
-            return default
-    return current
+
+def get_field_safely(data: Dict, field_path: str, default: Any = "N/A") -> Any:
+    """Walk a dotted path through nested dicts; tshark keys themselves contain
+    dots (e.g. ``ip.src``) so the first segment selects the layer and the rest
+    is the literal key."""
+    layer, _, key = field_path.partition(".")
+    if layer not in data or not isinstance(data[layer], dict):
+        return default
+    return data[layer].get(key, default)
+
+
+_TCP_FLAG_NAMES = ["fin", "syn", "res", "push", "ack", "urg", "ece", "cwr"]
+
+
+def decode_tcp_flags(tcp_layer: Dict) -> Dict[str, str]:
+    """Decode TCP flags from tshark output.
+
+    Modern tshark reports ``tcp.flags`` as a hex string (``0x0012``) and the
+    individual bits under ``tcp.flags_tree``; older builds inlined them. Handle
+    both and fall back to decoding the hex value."""
+    tree = tcp_layer.get("tcp.flags_tree", tcp_layer)
+    decoded: Dict[str, str] = {}
+    for name in ["syn", "ack", "fin", "rst", "psh", "urg"]:
+        key = f"tcp.flags.{'push' if name == 'psh' else name}"
+        if key in tree:
+            decoded[name] = "1" if str(tree[key]).lower() in ("1", "true", "set") else "0"
+
+    if not decoded:
+        raw = str(tcp_layer.get("tcp.flags", "")).strip()
+        try:
+            value = int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+        except ValueError:
+            return {}
+        bits = {"fin": 0x01, "syn": 0x02, "rst": 0x04, "psh": 0x08, "ack": 0x10, "urg": 0x20}
+        decoded = {k: "1" if value & b else "0" for k, b in bits.items()}
+    return decoded
+
 
 def extract_packet_details(frame_info: Dict) -> Dict[str, Any]:
-    """Extract comprehensive packet details based on protocol."""
+    """Extract the interesting fields of one packet from tshark's layer dict."""
     protocols = get_protocol_hierarchy(frame_info)
-    
-    # Basic frame information
-    details = {
-        "timestamp": get_field_safely(frame_info, 'frame.frame.time'),
-        "frame_number": get_field_safely(frame_info, 'frame.frame.number'),
-        "length": get_field_safely(frame_info, 'frame.frame.len'),
+    details: Dict[str, Any] = {
+        "timestamp": get_field_safely(frame_info, "frame.frame.time"),
+        "frame_number": get_field_safely(frame_info, "frame.frame.number"),
+        "length": get_field_safely(frame_info, "frame.frame.len"),
         "protocols": protocols,
-        "protocol_names": ", ".join(protocols)
+        "protocol_names": ", ".join(protocols),
     }
-    
-    # Ethernet layer
-    if 'eth' in frame_info:
+
+    if "eth" in frame_info:
         details["eth"] = {
-            "src_mac": get_field_safely(frame_info, 'eth.eth.src'),
-            "dst_mac": get_field_safely(frame_info, 'eth.eth.dst'),
-            "type": get_field_safely(frame_info, 'eth.eth.type')
+            "src_mac": get_field_safely(frame_info, "eth.eth.src"),
+            "dst_mac": get_field_safely(frame_info, "eth.eth.dst"),
+            "type": get_field_safely(frame_info, "eth.eth.type"),
         }
-    
-    # IPv4
-    if 'ip' in frame_info:
+
+    if "ip" in frame_info:
         details["ip"] = {
-            "src": get_field_safely(frame_info, 'ip.ip.src'),
-            "dst": get_field_safely(frame_info, 'ip.ip.dst'),
-            "ttl": get_field_safely(frame_info, 'ip.ip.ttl'),
-            "id": get_field_safely(frame_info, 'ip.ip.id'),
-            "flags": get_field_safely(frame_info, 'ip.ip.flags'),
-            "version": get_field_safely(frame_info, 'ip.ip.version')
+            "src": get_field_safely(frame_info, "ip.ip.src"),
+            "dst": get_field_safely(frame_info, "ip.ip.dst"),
+            "ttl": get_field_safely(frame_info, "ip.ip.ttl"),
+            "id": get_field_safely(frame_info, "ip.ip.id"),
+            "flags": get_field_safely(frame_info, "ip.ip.flags"),
+            "version": get_field_safely(frame_info, "ip.ip.version"),
         }
-    
-    # IPv6
-    if 'ipv6' in frame_info:
+
+    if "ipv6" in frame_info:
         details["ipv6"] = {
-            "src": get_field_safely(frame_info, 'ipv6.ipv6.src'),
-            "dst": get_field_safely(frame_info, 'ipv6.ipv6.dst'),
-            "hlim": get_field_safely(frame_info, 'ipv6.ipv6.hlim'),
-            "plen": get_field_safely(frame_info, 'ipv6.ipv6.plen'),
-            "version": get_field_safely(frame_info, 'ipv6.ipv6.version')
+            "src": get_field_safely(frame_info, "ipv6.ipv6.src"),
+            "dst": get_field_safely(frame_info, "ipv6.ipv6.dst"),
+            "hlim": get_field_safely(frame_info, "ipv6.ipv6.hlim"),
+            "plen": get_field_safely(frame_info, "ipv6.ipv6.plen"),
+            "version": get_field_safely(frame_info, "ipv6.ipv6.version"),
         }
-    
-    # TCP
-    if 'tcp' in frame_info:
+
+    if "tcp" in frame_info:
+        tcp = frame_info["tcp"]
         details["tcp"] = {
-            "srcport": get_field_safely(frame_info, 'tcp.tcp.srcport'),
-            "dstport": get_field_safely(frame_info, 'tcp.tcp.dstport'),
-            "flags": get_field_safely(frame_info, 'tcp.tcp.flags'),
-            "seq": get_field_safely(frame_info, 'tcp.tcp.seq'),
-            "ack": get_field_safely(frame_info, 'tcp.tcp.ack'),
-            "window_size": get_field_safely(frame_info, 'tcp.tcp.window_size'),
-            "len": get_field_safely(frame_info, 'tcp.tcp.len')
+            "srcport": tcp.get("tcp.srcport", "N/A"),
+            "dstport": tcp.get("tcp.dstport", "N/A"),
+            "flags": tcp.get("tcp.flags", "N/A"),
+            "seq": tcp.get("tcp.seq", "N/A"),
+            "ack": tcp.get("tcp.ack", "N/A"),
+            "window_size": tcp.get("tcp.window_size", "N/A"),
+            "len": tcp.get("tcp.len", "N/A"),
+            "flags_decoded": decode_tcp_flags(tcp),
         }
-        # Enhanced flag interpretation
-        flag_value = get_field_safely(frame_info, 'tcp.tcp.flags')
-        if flag_value != "N/A":
-            flag_dict = {}
-            if 'tcp.flags' in frame_info['tcp']:
-                tcp_flags = str(frame_info['tcp']['tcp.flags'])
-                flag_dict = {
-                    "syn": "1" if "SYN" in tcp_flags else "0",
-                    "ack": "1" if "ACK" in tcp_flags else "0",
-                    "fin": "1" if "FIN" in tcp_flags else "0",
-                    "rst": "1" if "RST" in tcp_flags else "0",
-                    "psh": "1" if "PSH" in tcp_flags else "0",
-                    "urg": "1" if "URG" in tcp_flags else "0"
-                }
-            details["tcp"]["flags_decoded"] = flag_dict
-    
-    # UDP
-    if 'udp' in frame_info:
+
+    if "udp" in frame_info:
         details["udp"] = {
-            "srcport": get_field_safely(frame_info, 'udp.udp.srcport'),
-            "dstport": get_field_safely(frame_info, 'udp.udp.dstport'),
-            "length": get_field_safely(frame_info, 'udp.udp.length'),
-            "checksum": get_field_safely(frame_info, 'udp.udp.checksum')
+            "srcport": get_field_safely(frame_info, "udp.udp.srcport"),
+            "dstport": get_field_safely(frame_info, "udp.udp.dstport"),
+            "length": get_field_safely(frame_info, "udp.udp.length"),
+            "checksum": get_field_safely(frame_info, "udp.udp.checksum"),
         }
-    
-    # ICMP
-    if 'icmp' in frame_info:
+
+    if "icmp" in frame_info:
         details["icmp"] = {
-            "type": get_field_safely(frame_info, 'icmp.icmp.type'),
-            "code": get_field_safely(frame_info, 'icmp.icmp.code'),
-            "checksum": get_field_safely(frame_info, 'icmp.icmp.checksum')
+            "type": get_field_safely(frame_info, "icmp.icmp.type"),
+            "code": get_field_safely(frame_info, "icmp.icmp.code"),
+            "checksum": get_field_safely(frame_info, "icmp.icmp.checksum"),
         }
-    
-    # ARP
-    if 'arp' in frame_info:
+
+    if "arp" in frame_info:
         details["arp"] = {
-            "opcode": get_field_safely(frame_info, 'arp.arp.opcode'),
-            "src_proto_ipv4": get_field_safely(frame_info, 'arp.arp.src.proto_ipv4'),
-            "dst_proto_ipv4": get_field_safely(frame_info, 'arp.arp.dst.proto_ipv4'),
-            "src_hw_mac": get_field_safely(frame_info, 'arp.arp.src.hw_mac'),
-            "dst_hw_mac": get_field_safely(frame_info, 'arp.arp.dst.hw_mac')
+            "opcode": get_field_safely(frame_info, "arp.arp.opcode"),
+            "src_proto_ipv4": get_field_safely(frame_info, "arp.arp.src.proto_ipv4"),
+            "dst_proto_ipv4": get_field_safely(frame_info, "arp.arp.dst.proto_ipv4"),
+            "src_hw_mac": get_field_safely(frame_info, "arp.arp.src.hw_mac"),
+            "dst_hw_mac": get_field_safely(frame_info, "arp.arp.dst.hw_mac"),
         }
-    
-    # DNS
-    if 'dns' in frame_info:
-        dns_data = {
-            "id": get_field_safely(frame_info, 'dns.dns.id'),
-            "flags": get_field_safely(frame_info, 'dns.dns.flags'),
-            "response": "1" if "dns.flags.response" in str(frame_info) else "0"
+
+    if "dns" in frame_info:
+        dns = frame_info["dns"]
+        flags_tree = dns.get("dns.flags_tree", {})
+        dns_data: Dict[str, Any] = {
+            "id": dns.get("dns.id", "N/A"),
+            "flags": dns.get("dns.flags", "N/A"),
+            "response": str(flags_tree.get("dns.flags.response", "0")),
+            "queries": [],
+            "answers": [],
         }
-        queries = []
-        answers = []
-        if 'Queries' in frame_info.get('dns', {}):
-            for query_key, query_value in frame_info['dns']['Queries'].items():
-                if isinstance(query_value, dict) and 'dns.qry.name' in query_value:
-                    queries.append({
-                        "name": query_value['dns.qry.name'],
-                        "type": get_field_safely(query_value, 'dns.qry.type')
-                    })
-        if 'Answers' in frame_info.get('dns', {}):
-            for answer_key, answer_value in frame_info['dns']['Answers'].items():
-                if isinstance(answer_value, dict):
-                    answer = {
-                        "name": get_field_safely(answer_value, 'dns.resp.name', ''),
-                        "type": get_field_safely(answer_value, 'dns.resp.type', ''),
-                        "ttl": get_field_safely(answer_value, 'dns.resp.ttl', '')
-                    }
-                    if 'dns.a' in answer_value:
-                        answer["ip"] = answer_value['dns.a']
-                    answers.append(answer)
-        dns_data["queries"] = queries
-        dns_data["answers"] = answers
+        for q in dns.get("Queries", {}).values():
+            if isinstance(q, dict) and "dns.qry.name" in q:
+                dns_data["queries"].append({"name": q["dns.qry.name"], "type": q.get("dns.qry.type", "N/A")})
+        for a in dns.get("Answers", {}).values():
+            if isinstance(a, dict):
+                answer = {
+                    "name": a.get("dns.resp.name", ""),
+                    "type": a.get("dns.resp.type", ""),
+                    "ttl": a.get("dns.resp.ttl", ""),
+                }
+                if "dns.a" in a:
+                    answer["ip"] = a["dns.a"]
+                if "dns.aaaa" in a:
+                    answer["ipv6"] = a["dns.aaaa"]
+                dns_data["answers"].append(answer)
         details["dns"] = dns_data
-    
-    # HTTP
-    if 'http' in frame_info:
-        http_data = {}
-        request_method = get_field_safely(frame_info, 'http.http.request.method')
-        if request_method != "N/A":
-            http_data["request"] = {
-                "method": request_method,
-                "uri": get_field_safely(frame_info, 'http.http.request.uri'),
-                "version": get_field_safely(frame_info, 'http.http.request.version')
+
+    if "http" in frame_info:
+        # tshark 4.x nests request/status fields under the request-line key
+        # (e.g. "GET / HTTP/1.1\r\n": {"http.request.method": ...}); flatten it.
+        http: Dict[str, Any] = {}
+        for k, v in frame_info["http"].items():
+            if isinstance(v, dict) and not k.startswith("http."):
+                http.update({kk: vv for kk, vv in v.items() if isinstance(vv, str)})
+            else:
+                http[k] = v
+        http_data: Dict[str, Any] = {}
+        method = http.get("http.request.method")
+        if method:
+            headers = {
+                k.replace("http.", "", 1): v
+                for k, v in http.items()
+                if k.startswith("http.") and not k.startswith(("http.request", "http.response"))
+                and isinstance(v, str)
             }
-            headers = {}
-            if 'http.request.line' in frame_info['http']:
-                for key, value in frame_info['http'].items():
-                    if key.startswith('http.') and not key.startswith('http.request') and not key.startswith('http.response'):
-                        header_name = key.replace('http.', '')
-                        headers[header_name] = value
-            http_data["request"]["headers"] = headers
-        response_code = get_field_safely(frame_info, 'http.http.response.code')
-        if response_code != "N/A":
+            http_data["request"] = {
+                "method": method,
+                "uri": http.get("http.request.uri", "N/A"),
+                "version": http.get("http.request.version", "N/A"),
+                "headers": headers,
+            }
+        code = http.get("http.response.code")
+        if code:
             http_data["response"] = {
-                "code": response_code,
-                "phrase": get_field_safely(frame_info, 'http.http.response.phrase'),
-                "version": get_field_safely(frame_info, 'http.http.response.version')
+                "code": code,
+                "phrase": http.get("http.response.phrase", "N/A"),
+                "version": http.get("http.response.version", "N/A"),
             }
         details["http"] = http_data
-    
-    # DHCP/DHCPv6
-    if 'dhcp' in frame_info:
+
+    if "dhcp" in frame_info:
         details["dhcp"] = {
-            "msgtype": get_field_safely(frame_info, 'dhcp.dhcp.type'),
-            "client_mac": get_field_safely(frame_info, 'dhcp.dhcp.hw.mac_addr'),
-            "client_ip": get_field_safely(frame_info, 'dhcp.dhcp.client_ip'),
-            "your_ip": get_field_safely(frame_info, 'dhcp.dhcp.your_ip')
+            "msgtype": get_field_safely(frame_info, "dhcp.dhcp.type"),
+            "client_mac": get_field_safely(frame_info, "dhcp.dhcp.hw.mac_addr"),
+            "client_ip": get_field_safely(frame_info, "dhcp.dhcp.client_ip"),
+            "your_ip": get_field_safely(frame_info, "dhcp.dhcp.your_ip"),
         }
-    elif 'dhcpv6' in frame_info:
+    elif "dhcpv6" in frame_info:
         details["dhcpv6"] = {
-            "msgtype": get_field_safely(frame_info, 'dhcpv6.dhcpv6.msgtype'),
-            "xid": get_field_safely(frame_info, 'dhcpv6.dhcpv6.xid')
+            "msgtype": get_field_safely(frame_info, "dhcpv6.dhcpv6.msgtype"),
+            "xid": get_field_safely(frame_info, "dhcpv6.dhcpv6.xid"),
         }
-    
-    # Try to extract payload data if available
-    for proto in ['data', 'tcp', 'udp']:
-        if proto in frame_info and f'{proto}.payload' in frame_info[proto]:
-            details["payload"] = frame_info[proto][f'{proto}.payload']
+
+    for proto in ("data", "tcp", "udp"):
+        layer = frame_info.get(proto)
+        if isinstance(layer, dict) and f"{proto}.payload" in layer:
+            details["payload"] = layer[f"{proto}.payload"]
             break
-    
+
     return details
 
-def create_analysis_prompt(packet_details: Dict[str, Any]) -> str:
-    """Create a prompt for the LLM based on packet details."""
-    prompt = f"""
-I need you to analyze this network packet and explain what's happening in technical detail.
 
-PACKET DETAILS:
-Frame #: {packet_details.get('frame_number')}
-Timestamp: {packet_details.get('timestamp')}
-Protocols: {packet_details.get('protocol_names')}
-Frame Length: {packet_details.get('length')} bytes
-"""
-    for proto in ['eth', 'ip', 'ipv6', 'tcp', 'udp', 'icmp', 'arp', 'dns', 'http', 'dhcp', 'dhcpv6']:
-        if proto in packet_details:
-            prompt += f"\n{proto.upper()} LAYER:\n"
-            for key, value in packet_details[proto].items():
-                if isinstance(value, dict):
-                    prompt += f"- {key}:\n"
-                    for subkey, subvalue in value.items():
-                        prompt += f"  - {subkey}: {subvalue}\n"
-                elif isinstance(value, list) and value:
-                    prompt += f"- {key}:\n"
-                    for item in value:
-                        if isinstance(item, dict):
-                            for subkey, subvalue in item.items():
-                                prompt += f"  - {subkey}: {subvalue}\n"
-                        else:
-                            prompt += f"  - {item}\n"
-                else:
-                    prompt += f"- {key}: {value}\n"
-    
+# ---------------------------------------------------------------------------
+# LLM analysis
+# ---------------------------------------------------------------------------
+
+def create_analysis_prompt(packet_details: Dict[str, Any]) -> str:
+    lines = [
+        "I need you to analyze this network packet and explain what's happening in technical detail.",
+        "",
+        "PACKET DETAILS:",
+        f"Frame #: {packet_details.get('frame_number')}",
+        f"Timestamp: {packet_details.get('timestamp')}",
+        f"Protocols: {packet_details.get('protocol_names')}",
+        f"Frame Length: {packet_details.get('length')} bytes",
+    ]
+    for proto in ("eth", "ip", "ipv6", "tcp", "udp", "icmp", "arp", "dns", "http", "dhcp", "dhcpv6"):
+        if proto not in packet_details:
+            continue
+        lines.append(f"\n{proto.upper()} LAYER:")
+        for key, value in packet_details[proto].items():
+            if isinstance(value, dict):
+                lines.append(f"- {key}:")
+                lines.extend(f"  - {k}: {v}" for k, v in value.items())
+            elif isinstance(value, list) and value:
+                lines.append(f"- {key}:")
+                for item in value:
+                    if isinstance(item, dict):
+                        lines.extend(f"  - {k}: {v}" for k, v in item.items())
+                    else:
+                        lines.append(f"  - {item}")
+            else:
+                lines.append(f"- {key}: {value}")
+
     if "payload" in packet_details:
-        payload = packet_details["payload"]
+        payload = str(packet_details["payload"])
         if len(payload) > 200:
             payload = payload[:200] + "... [truncated]"
-        prompt += f"\nPAYLOAD:\n{payload}\n"
-    
-    prompt += """
-Please provide a detailed technical analysis of this packet, including:
-1. What exactly is happening in this communication.
-2. The purpose and function of this packet in the network conversation.
-3. Any notable characteristics, flags, or patterns.
-4. Potential security implications (if any).
-5. Context about the protocols involved.
+        lines += ["", "PAYLOAD:", payload]
 
-Format your response as a clear, detailed explanation suitable for a network analyst.
-"""
-    return prompt
+    lines += [
+        "",
+        "Please provide a detailed technical analysis of this packet, including:",
+        "1. What exactly is happening in this communication.",
+        "2. The purpose and function of this packet in the network conversation.",
+        "3. Any notable characteristics, flags, or patterns.",
+        "4. Potential security implications (if any).",
+        "5. Context about the protocols involved.",
+        "",
+        "Format your response as a clear, detailed explanation suitable for a network analyst.",
+    ]
+    return "\n".join(lines)
 
-def query_lm_studio(packet_details: Dict[str, Any]) -> Optional[str]:
-    """Send packet data to LM Studio server and get analysis."""
-    prompt = create_analysis_prompt(packet_details)
+
+def llm_available(base_url: str, timeout: float = 5.0) -> bool:
+    """Return True if an OpenAI-compatible server answers ``/models``."""
+    try:
+        resp = requests.get(f"{base_url.rstrip('/')}/models", timeout=timeout)
+        if resp.status_code == 200:
+            models = [m.get("id") for m in resp.json().get("data", [])]
+            logger.info("LLM server available at %s; models: %s", base_url, models)
+            return True
+        logger.error("LLM server returned HTTP %s", resp.status_code)
+    except requests.RequestException as exc:
+        logger.error("Could not reach LLM server at %s: %s", base_url, exc)
+    return False
+
+
+def query_llm(packet_details: Dict[str, Any], base_url: str, config: Dict[str, Any] = LLM_CONFIG) -> Optional[str]:
     payload = {
-        "model": LLM_CONFIG["model"],
+        "model": config["model"],
         "messages": [
-            {"role": "system", "content": "You are a network security expert analyzing packet captures. Provide detailed, technical analysis of network packets explaining exactly what is happening, potential security implications, and context about the protocols involved."},
-            {"role": "user", "content": prompt}
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": create_analysis_prompt(packet_details)},
         ],
-        "temperature": LLM_CONFIG["temperature"],
-        "max_tokens": LLM_CONFIG["max_tokens"],
-        "top_p": LLM_CONFIG["top_p"]
+        "temperature": config["temperature"],
+        "max_tokens": config["max_tokens"],
+        "top_p": config["top_p"],
     }
-    
-    logging.info(f"Querying LM Studio for packet {packet_details.get('frame_number')}")
     try:
-        response = requests.post(
-            LM_STUDIO_URL,
-            headers={"Content-Type": "application/json"},
-            json=payload,
-            timeout=LLM_CONFIG["timeout"]
-        )
-        if response.status_code == 200:
-            result = response.json()
-            if "choices" in result and len(result["choices"]) > 0:
-                analysis = result["choices"][0]["message"]["content"]
-                logging.debug(f"LLM Analysis for packet {packet_details.get('frame_number')}: {analysis}")
-                return analysis
-            else:
-                msg = f"Unexpected response format from LM Studio: {result}"
-                logging.warning(msg)
-                print(f"[WARNING] {msg}")
-        else:
-            msg = f"Error from LM Studio API: {response.status_code} - {response.text}"
-            logging.error(msg)
-            print(f"[ERROR] {msg}")
-    except requests.exceptions.RequestException as e:
-        msg = f"Request exception when querying LM Studio: {e}"
-        logging.error(msg)
-        print(f"[ERROR] {msg}")
-    except Exception as e:
-        logging.exception(f"Unexpected error in LLM query: {e}")
-        print(f"[ERROR] Unexpected error in LLM query: {e}")
-    return None
+        resp = requests.post(f"{base_url.rstrip('/')}/chat/completions", json=payload, timeout=config["timeout"])
+        if resp.status_code != 200:
+            logger.error("LLM API error %s: %s", resp.status_code, resp.text[:200])
+            return None
+        choices = resp.json().get("choices") or []
+        if not choices:
+            logger.warning("LLM returned no choices")
+            return None
+        return choices[0]["message"]["content"]
+    except (requests.RequestException, KeyError, ValueError) as exc:
+        logger.error("LLM query failed for frame %s: %s", packet_details.get("frame_number"), exc)
+        return None
 
-def create_dataset():
-    """Create training dataset with LLM-enhanced analysis."""
-    logging.info("----- Starting dataset creation process -----")
-    
-    # Check if tshark is installed
-    if not check_tshark_installed():
-        print("[!] tshark is not installed or not in PATH. Exiting.")
-        return
 
-    # Verify the PCAP file exists
-    if not verify_file(pcap_path, "PCAP file"):
-        print("[!] PCAP file is missing. Exiting.")
-        return
+def fallback_analysis(details: Dict[str, Any]) -> str:
+    """Deterministic description used when no LLM analysis is available."""
+    parts = [f"Frame {details.get('frame_number')}: {details.get('protocol_names')} packet, {details.get('length')} bytes."]
+    if "ip" in details:
+        parts.append(f"IPv4 {details['ip']['src']} -> {details['ip']['dst']} (TTL {details['ip']['ttl']}).")
+    if "ipv6" in details:
+        parts.append(f"IPv6 {details['ipv6']['src']} -> {details['ipv6']['dst']}.")
+    if "tcp" in details:
+        flags = ",".join(k.upper() for k, v in details["tcp"].get("flags_decoded", {}).items() if v == "1") or "none"
+        parts.append(f"TCP {details['tcp']['srcport']} -> {details['tcp']['dstport']} flags [{flags}].")
+    if "udp" in details:
+        parts.append(f"UDP {details['udp']['srcport']} -> {details['udp']['dstport']}.")
+    if "dns" in details:
+        names = ", ".join(q["name"] for q in details["dns"]["queries"]) or "n/a"
+        kind = "response" if details["dns"]["response"] == "1" else "query"
+        parts.append(f"DNS {kind} for {names}.")
+    if "http" in details and "request" in details["http"]:
+        r = details["http"]["request"]
+        parts.append(f"HTTP {r['method']} {r['uri']}.")
+    if "http" in details and "response" in details["http"]:
+        parts.append(f"HTTP response {details['http']['response']['code']}.")
+    if "arp" in details:
+        parts.append(f"ARP opcode {details['arp']['opcode']} asking about {details['arp']['dst_proto_ipv4']}.")
+    if "icmp" in details:
+        parts.append(f"ICMP type {details['icmp']['type']} code {details['icmp']['code']}.")
+    return " ".join(parts)
 
-    # Extract PCAP to JSON
-    if not extract_pcap_to_json(pcap_path, json_path):
-        logging.error("Failed to extract PCAP data. Exiting dataset creation.")
-        print("[ERROR] PCAP extraction failed. Exiting.")
-        return
 
-    # Verify JSON file after extraction
-    if not verify_file(json_path, "JSON output file"):
-        print("[ERROR] JSON output file is missing or empty. Exiting.")
-        return
+# ---------------------------------------------------------------------------
+# Dataset creation
+# ---------------------------------------------------------------------------
 
-    # Load JSON data
-    logging.info(f"Loading packet data from {json_path}")
-    try:
-        with open(json_path, "r") as f:
-            packet_data = json.load(f)
-    except json.JSONDecodeError as e:
-        msg = f"Failed to parse JSON from {json_path}: {e}"
-        logging.error(msg)
-        print(f"[ERROR] {msg}")
-        return
-    except FileNotFoundError:
-        msg = f"JSON file {json_path} not found."
-        logging.error(msg)
-        print(f"[ERROR] {msg}")
-        return
-
-    # Check LM Studio server health and list available models
-    try:
-        test_response = requests.get("http://10.5.0.2:1234/v1/models", timeout=5)
-        if test_response.status_code != 200:
-            msg = "LM Studio API is not responding correctly. Ensure it's running on port 1234."
-            logging.error(msg)
-            print(f"[ERROR] {msg}")
-            return
-        models_info = test_response.json()
-        logging.info(f"LM Studio API is available. Models: {models_info}")
-        print(f"[INFO] LM Studio API is available. Models: {models_info}")
-    except requests.exceptions.RequestException as e:
-        msg = f"Could not connect to LM Studio API: {e}"
-        logging.error(msg)
-        print(f"[ERROR] {msg}")
-        return
-
-    dataset = []
+def build_dataset(
+    packet_data: List[Dict],
+    llm_url: Optional[str],
+    limit: Optional[int] = None,
+    max_retries: int = 2,
+    retry_delay: float = 2.0,
+) -> List[Dict[str, Any]]:
+    """Turn tshark JSON into instruction/input/output records."""
+    dataset: List[Dict[str, Any]] = []
+    packets = packet_data[:limit] if limit else packet_data
+    total = len(packets)
     skipped = 0
-    processed = 0
-    total_packets = len(packet_data)
-    logging.info(f"Processing {total_packets} packets from JSON data.")
-    print(f"[*] Starting processing of {total_packets} packets with LLM analysis...")
 
-    for i, packet in enumerate(packet_data):
-        try:
-            frame_info = packet.get('_source', {}).get('layers', {})
-            if not frame_info or not isinstance(frame_info, dict):
-                skipped += 1
-                msg = f"Skipping packet at index {i}: missing or invalid frame info."
-                logging.debug(msg)
-                print(f"[WARNING] {msg}")
-                continue
-
-            # Extract packet details
-            packet_details = extract_packet_details(frame_info)
-            logging.debug(f"Extracted details for packet {packet_details.get('frame_number')}.")
-
-            # Query LM Studio with retries
-            llm_analysis = None
-            max_retries = 2
-            for attempt in range(max_retries):
-                llm_analysis = query_lm_studio(packet_details)
-                if llm_analysis:
-                    break
-                msg = f"Attempt {attempt+1} failed for packet {packet_details.get('frame_number')}. Retrying..."
-                logging.warning(msg)
-                print(f"[WARNING] {msg}")
-                time.sleep(2)
-
-            if not llm_analysis:
-                msg = f"LLM analysis failed for packet {packet_details.get('frame_number')}. Using fallback description."
-                logging.warning(msg)
-                print(f"[WARNING] {msg}")
-                llm_analysis = f"This is a {packet_details.get('protocol_names')} packet with frame number {packet_details.get('frame_number')}."
-
-            # Build training example
-            item = {
-                "instruction": "Analyze this network packet data and provide a detailed technical explanation of what's happening.",
-                "input": json.dumps(packet_details, indent=2),
-                "output": llm_analysis
-            }
-            dataset.append(item)
-            processed += 1
-
-            # Log progress every 10 packets or on the last one
-            if (i + 1) % 10 == 0 or (i + 1) == total_packets:
-                progress_message = f"Processed {i+1}/{total_packets} packets."
-                logging.info(progress_message)
-                print(f"[*] {progress_message}")
-        except Exception as e:
-            logging.exception(f"Error processing packet at index {i}: {e}")
-            print(f"[ERROR] Error processing packet at index {i}: {e}")
+    for i, packet in enumerate(packets):
+        frame_info = packet.get("_source", {}).get("layers", {})
+        if not isinstance(frame_info, dict) or not frame_info:
             skipped += 1
+            continue
+        try:
+            details = extract_packet_details(frame_info)
+        except Exception as exc:  # noqa: BLE001 - keep going on odd packets
+            logger.exception("Failed to extract packet %d: %s", i, exc)
+            skipped += 1
+            continue
 
-    # Save the dataset to file
-    try:
-        with open(dataset_out, "w") as f:
+        analysis = None
+        if llm_url:
+            for attempt in range(max_retries):
+                analysis = query_llm(details, llm_url)
+                if analysis:
+                    break
+                logger.warning("Attempt %d failed for frame %s", attempt + 1, details.get("frame_number"))
+                time.sleep(retry_delay)
+        source = "llm" if analysis else "fallback"
+        if not analysis:
+            analysis = fallback_analysis(details)
+
+        dataset.append({
+            "instruction": "Analyze this network packet data and provide a detailed technical explanation of what's happening.",
+            "input": json.dumps(details, indent=2),
+            "output": analysis,
+            "metadata": {"frame_number": details.get("frame_number"), "analysis_source": source},
+        })
+        if (i + 1) % 10 == 0 or i + 1 == total:
+            logger.info("Processed %d/%d packets", i + 1, total)
+
+    logger.info("Dataset built: %d entries, %d skipped", len(dataset), skipped)
+    return dataset
+
+
+def write_dataset(dataset: List[Dict[str, Any]], out_path: str, jsonl: bool = False) -> None:
+    with open(out_path, "w") as f:
+        if jsonl:
+            for item in dataset:
+                f.write(json.dumps(item) + "\n")
+        else:
             json.dump(dataset, f, indent=2)
-        logging.info(f"Dataset successfully written to {dataset_out}")
-        print(f"[✓] Dataset written to {dataset_out} with {processed} entries ({skipped} skipped).")
-    except Exception as e:
-        msg = f"Failed to write dataset to {dataset_out}: {e}"
-        logging.exception(msg)
-        print(f"[ERROR] {msg}")
+    logger.info("Dataset written to %s (%d entries)", out_path, len(dataset))
 
-    # Verify dataset output file
-    verify_file(dataset_out, "Dataset output file")
-    logging.info("----- Dataset creation process complete -----")
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("pcap", help="input PCAP/PCAPNG file")
+    p.add_argument("-o", "--output", default="llm_enhanced_dataset.json", help="dataset output path")
+    p.add_argument("--json-out", default=None, help="where to keep the intermediate tshark JSON (default: <pcap>.json)")
+    p.add_argument("--llm-url", default=DEFAULT_LLM_URL, help=f"OpenAI-compatible base URL (default {DEFAULT_LLM_URL})")
+    p.add_argument("--model", default=DEFAULT_MODEL, help=f"model id (default {DEFAULT_MODEL})")
+    p.add_argument("--no-llm", action="store_true", help="skip LLM analysis; emit deterministic descriptions")
+    p.add_argument("--require-llm", action="store_true", help="abort if the LLM server is unreachable")
+    p.add_argument("--limit", type=int, default=None, help="only process the first N packets")
+    p.add_argument("--jsonl", action="store_true", help="write JSON Lines instead of a JSON array")
+    p.add_argument("--hex", action="store_true", help="include raw hex dumps in the tshark JSON (large)")
+    p.add_argument("--log-file", default="llm_packet_analyzer.log")
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    setup_logging(args.log_file, args.verbose)
+    LLM_CONFIG["model"] = args.model
+
+    if not check_tshark_installed():
+        return 2
+    json_path = args.json_out or f"{os.path.splitext(args.pcap)[0]}.json"
+    if not extract_pcap_to_json(args.pcap, json_path, include_hex=args.hex):
+        return 1
+    with open(json_path) as f:
+        packet_data = json.load(f)
+
+    llm_url: Optional[str] = None if args.no_llm else args.llm_url
+    if llm_url and not llm_available(llm_url):
+        if args.require_llm:
+            logger.error("LLM server required but unreachable; aborting.")
+            return 3
+        logger.warning("LLM unreachable — continuing with deterministic fallback descriptions (use --require-llm to abort).")
+        llm_url = None
+
+    dataset = build_dataset(packet_data, llm_url, limit=args.limit)
+    write_dataset(dataset, args.output, jsonl=args.jsonl)
+    print(f"[✓] {len(dataset)} entries written to {args.output}")
+    return 0
+
 
 if __name__ == "__main__":
-    create_dataset()
+    sys.exit(main())
